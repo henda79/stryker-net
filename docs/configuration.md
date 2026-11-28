@@ -411,8 +411,6 @@ var t = true;
 ConfigureAwait(t); 
 ```
 
-Ignoring a method usually ignores the whole call chain it ends, so ignoring `ToList` also skips the mutations in `items.Where(x => x < 5).ToList()`. `ConfigureAwait` is the exception: only its own argument is skipped, and the awaited call is still mutated, so in `await SaveAsync(x + 1).ConfigureAwait(false)` the `x + 1` is.
-
 You can also ignore constructors by specifying the type and adding the `.ctor` suffix.
 
 You can also qualify method names by (partial) class name.

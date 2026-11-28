@@ -23,23 +23,22 @@ public sealed class IgnoredMethodMutantFilter : IMutantFilter
 
         public IEnumerable<IMutant> FilterMutants(IEnumerable<IMutant> mutants, IReadOnlyFileLeaf file, IStrykerOptions options) =>
             options.IgnoredMethods.Any() ?
-                    mutants.Where(m => !IsPartOfIgnoredMethodCall(m.Mutation.OriginalNode, m.Mutation.OriginalNode, options)) :
+                    mutants.Where(m => !IsPartOfIgnoredMethodCall(m.Mutation.OriginalNode, options)) :
                     mutants;
 
-    private bool IsPartOfIgnoredMethodCall(SyntaxNode syntaxNode, SyntaxNode mutated, IStrykerOptions options, bool canGoUp = true) => syntaxNode switch
+    private bool IsPartOfIgnoredMethodCall(SyntaxNode syntaxNode, IStrykerOptions options, bool canGoUp = true) => syntaxNode switch
     {
         // Check if the current node is an invocation. This will also ignore invokable properties like `Func<bool> MyProp { get;}`
         // follow the invocation chain to see if it ends with a filtered one
-        InvocationExpressionSyntax invocation => (MatchesAnIgnoredMethod(
-                                                      _triviaRemover.Visit(invocation.Expression).ToString(),
-                                                      options)
-                                                  && !IsOutsideConfigureAwaitArguments(invocation, mutated))
+        InvocationExpressionSyntax invocation => MatchesAnIgnoredMethod(
+                                                     _triviaRemover.Visit(invocation.Expression).ToString(),
+                                                     options)
                                                  || (invocation.Parent is MemberAccessExpressionSyntax &&
                                                      invocation.Parent.Parent is InvocationExpressionSyntax &&
-                                                     IsPartOfIgnoredMethodCall(invocation.Parent.Parent, mutated, options,
+                                                     IsPartOfIgnoredMethodCall(invocation.Parent.Parent, options,
                                                          false)) || (canGoUp &&
                                                                      IsPartOfIgnoredMethodCall(invocation.Parent,
-                                                                         mutated, options)),
+                                                                         options)),
 
         // Check if the current node is an object creation syntax (constructor invocation).
         ObjectCreationExpressionSyntax creation => MatchesAnIgnoredMethod(
@@ -49,28 +48,28 @@ public sealed class IgnoredMethodMutantFilter : IMutantFilter
             && MatchesAnIgnoredMethod(
                         _triviaRemover.Visit(creation.FirstAncestorOrSelf<VariableDeclarationSyntax>().Type) + ".ctor", options),
 
-        ConditionalAccessExpressionSyntax conditional => IsPartOfIgnoredMethodCall(conditional.WhenNotNull, mutated, options,
+        ConditionalAccessExpressionSyntax conditional => IsPartOfIgnoredMethodCall(conditional.WhenNotNull, options,
             false),
 
         ConditionalExpressionSyntax conditionalExpression =>
-            (IsPartOfIgnoredMethodCall(conditionalExpression.WhenTrue, mutated, options, false) &&
-             IsPartOfIgnoredMethodCall(conditionalExpression.WhenFalse, mutated, options, false))
-            || (canGoUp && IsPartOfIgnoredMethodCall(conditionalExpression.Parent, mutated, options)),
+            (IsPartOfIgnoredMethodCall(conditionalExpression.WhenTrue, options, false) &&
+             IsPartOfIgnoredMethodCall(conditionalExpression.WhenFalse, options, false))
+            || (canGoUp && IsPartOfIgnoredMethodCall(conditionalExpression.Parent, options)),
 
         ExpressionStatementSyntax expressionStatement => IsPartOfIgnoredMethodCall(expressionStatement.Expression,
-            mutated, options, false),
+            options, false),
 
         AssignmentExpressionSyntax assignmentExpression => IsPartOfIgnoredMethodCall(assignmentExpression.Right,
-            mutated, options, false),
+            options, false),
 
-        AwaitExpressionSyntax awaitExpression => IsPartOfIgnoredMethodCall(awaitExpression.Expression, mutated, options,
+        AwaitExpressionSyntax awaitExpression => IsPartOfIgnoredMethodCall(awaitExpression.Expression, options,
             false),
 
         LocalDeclarationStatementSyntax localDeclaration => localDeclaration.Declaration.Variables.All(v =>
-            IsPartOfIgnoredMethodCall(v.Initializer?.Value, mutated, options, false)),
+            IsPartOfIgnoredMethodCall(v.Initializer?.Value, options, false)),
 
         BlockSyntax { Statements.Count: > 0 } block => block.Statements.All(s =>
-            IsPartOfIgnoredMethodCall(s, mutated, options, false)),
+            IsPartOfIgnoredMethodCall(s, options, false)),
 
         ConstructorInitializerSyntax constructorInitializer => MatchesAnIgnoredMethod(
             _triviaRemover.Visit(constructorInitializer) + ".ctor", options),
@@ -78,25 +77,11 @@ public sealed class IgnoredMethodMutantFilter : IMutantFilter
         MemberDeclarationSyntax => false,
 
         // Traverse the tree upwards.
-        { Parent: not null } => canGoUp && IsPartOfIgnoredMethodCall(syntaxNode.Parent, mutated, options),
+        { Parent: not null } => canGoUp && IsPartOfIgnoredMethodCall(syntaxNode.Parent, options),
         _ => false,
     };
 
     private static bool MatchesAnIgnoredMethod(string expressionString, IStrykerOptions options) => options.IgnoredMethods.Any(r => r.IsMatch(expressionString));
-
-    /// <summary>
-    /// ConfigureAwait's argument only picks the context the code resumes on, so ignoring it
-    /// should drop that argument's mutants alone. The task it is called on, the awaited call
-    /// and its arguments, is the code under test, and so is the statement as a whole: those
-    /// stay, unlike other ignored methods, whose whole call chain is ignored.
-    /// </summary>
-    private static bool IsOutsideConfigureAwaitArguments(InvocationExpressionSyntax invocation, SyntaxNode mutated) =>
-        invocation.Expression switch
-        {
-            MemberAccessExpressionSyntax { Name.Identifier.ValueText: "ConfigureAwait" } => true,
-            MemberBindingExpressionSyntax { Name.Identifier.ValueText: "ConfigureAwait" } => true,
-            _ => false,
-        } && !invocation.ArgumentList.Span.Contains(mutated.Span);
 
     /// <summary>
     /// Removes comments, whitespace, and other junk from a syntax tree.
