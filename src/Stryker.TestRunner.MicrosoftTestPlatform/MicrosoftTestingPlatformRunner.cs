@@ -52,6 +52,9 @@ public class MicrosoftTestingPlatformRunner : IDisposable
 
     private TestCaseFilterExpression? _strykerSideFilter;
 
+    // Kept between mutants: it remembers which tests fail in this runner's hosts whatever the mutant
+    private readonly KillVerifier _killVerifier;
+
     private string RunnerId => $"MtpRunner-{_id}";
 
     /// <summary>
@@ -81,6 +84,7 @@ public class MicrosoftTestingPlatformRunner : IDisposable
         _discoveryLock = discoveryLock;
         _logger = logger;
         _options = options;
+        _killVerifier = new KillVerifier(logger, NameOf);
 
         // Create unique file paths for this runner to communicate with the test process.
         // The names embed the process id plus a per-instance nonce: coverage files are only deleted
@@ -110,7 +114,7 @@ public class MicrosoftTestingPlatformRunner : IDisposable
         return RunAllTestsAsync(assemblies, mutantId: -1, mutants: null, update: null);
     }
 
-    public Task<ITestRunResult> TestMultipleMutantsAsync(
+    public async Task<ITestRunResult> TestMultipleMutantsAsync(
         IProjectAndTests project,
         ITimeoutValueCalculator? timeoutCalc,
         IReadOnlyList<IMutant> mutants,
@@ -125,8 +129,86 @@ public class MicrosoftTestingPlatformRunner : IDisposable
         _logger.LogDebug("{RunnerId}: Testing mutant(s) [{Mutants}] with active mutation ID: {MutantId}",
             RunnerId, string.Join(",", mutants.Select(m => m.Id)), mutantId);
 
-        return RunAllTestsAsync(assemblies, mutantId, mutants, update, timeoutCalc);
+        // A static mutant is out of reach here: the host's statics were set before it was activated
+        if (mutants.Count != 1 || mutants[0].IsStaticValue || mutants[0].AssessingTests is null)
+        {
+            return await RunAllTestsAsync(assemblies, mutantId, mutants, update, timeoutCalc).ConfigureAwait(false);
+        }
+
+        var result = await RunAllTestsAsync(assemblies, mutantId, mutants, update: null, timeoutCalc).ConfigureAwait(false);
+        if (!result.FailingTests.IsEveryTest && result.FailingTests.Count > 0 && !result.SessionTimedOut && !result.SessionHadRuntimeIssue)
+        {
+            result = await VerifyKillAsync(assemblies, mutants, result, timeoutCalc).ConfigureAwait(false);
+        }
+
+        // a crash caught by RunAllTestsAsync itself never reached the handler either
+        if (!result.FailingTests.IsEveryTest)
+        {
+            update?.Invoke(mutants, result.FailingTests, result.ExecutedTests, result.TimedOutTests);
+        }
+        return result;
     }
+
+    /// <summary>The result with only the failures the mutant can be held to; see <see cref="KillVerifier"/>.</summary>
+    private async Task<ITestRunResult> VerifyKillAsync(
+        IReadOnlyList<string> assemblies, IReadOnlyList<IMutant> mutants, ITestRunResult result, ITimeoutValueCalculator? timeoutCalc)
+    {
+        async Task<SubsetOutcome> RunSubsetAsync(IReadOnlyCollection<string> tests, bool withMutant)
+        {
+            WriteMutantIdToFile(withMutant ? mutants[0].Id : -1);
+            var wanted = tests.ToHashSet();
+            var failed = new List<string>();
+            foreach (var assembly in assemblies)
+            {
+                var (ran, timedOut, discovered) = await RunAssemblyTestsAsync(assembly, timeoutCalc, mutants, node => wanted.Contains(node.Uid)).ConfigureAwait(false);
+                if (timedOut)
+                {
+                    await HandleAssemblyTimeoutAsync(assembly, discovered ?? [], []).ConfigureAwait(false);
+                    return new SubsetOutcome([], Inconclusive: true);
+                }
+
+                if (ran is null)
+                {
+                    continue;
+                }
+
+                if (ran.FailingTests.IsEveryTest || !ran.TimedOutTests.IsEmpty)
+                {
+                    return new SubsetOutcome([], Inconclusive: true);
+                }
+
+                failed.AddRange(ran.FailingTests.GetIdentifiers());
+            }
+
+            return new SubsetOutcome(failed, Inconclusive: false);
+        }
+
+        async Task ReplaceHostsAsync()
+        {
+            foreach (var assembly in assemblies)
+            {
+                await ReplaceHostAsync(assembly).ConfigureAwait(false);
+            }
+        }
+
+        var failing = result.FailingTests.GetIdentifiers().ToList();
+        var blamed = await _killVerifier.VerifyAsync(mutants[0].Id, failing, RunSubsetAsync, ReplaceHostsAsync).ConfigureAwait(false);
+        return blamed.Count == failing.Count
+            ? result
+            : new TestRunResult(result.TestDescriptions, result.ExecutedTests, new TestIdentifierList(blamed), result.TimedOutTests,
+                result.ResultMessage, result.Messages, result.Duration);
+    }
+
+    private string NameOf(string testUid)
+    {
+        lock (_discoveryLock)
+        {
+            return _testDescriptions.TryGetValue(testUid, out var test) ? test.Description.Name : testUid;
+        }
+    }
+
+    /// <summary>Discards the test host of an assembly; the next run starts a fresh one. Overridable for unit testing.</summary>
+    internal virtual Task ReplaceHostAsync(string assembly) => DiscardServerAsync(assembly);
 
     public async Task ResetServerAsync()
     {
